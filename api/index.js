@@ -64,6 +64,7 @@ async function getConfig(db) {
       _id: 'main_config',
       is_active: true,
       batch_size: 5,
+      pending_batch_count: 0,
       schedule_times: ['05:00', '20:00'],
       last_message_id: 7,
       last_posted_hour: null,
@@ -96,6 +97,7 @@ async function getConfig(db) {
     if (cfg.archive_sync_enabled === undefined) updates.archive_sync_enabled = true;
     if (cfg.archive_last_source_id === undefined) updates.archive_last_source_id = cfg.last_message_id || 7;
     if (cfg.archive_count === undefined) updates.archive_count = 0;
+    if (cfg.pending_batch_count === undefined) updates.pending_batch_count = 0;
     if (!cfg.restore_state) {
       updates.restore_state = {
         is_restoring: false,
@@ -268,8 +270,8 @@ async function copyWithExtractedButtons(sourceId, targetId, msgId, options = {})
   return targetMsg;
 }
 
-// --- Priority 1: Fast Posting Batch Loop (Zero Pointer Drift) ---
-async function runPostingBatch(db, manualTrigger = false) {
+// --- Priority 1: Multi-Cycle Posting Batch Loop (Zero Pointer Drift) ---
+async function runPostingBatch(db, manualTrigger = false, overrideQuota = null) {
   const locked = await acquireLock(db);
   if (!locked) return { posted: 0, busy: true };
 
@@ -284,10 +286,18 @@ async function runPostingBatch(db, manualTrigger = false) {
   let nextValidMsgId = initialMsgId; // Advances ONLY when a message actually succeeds/skips
   let postedCount = 0;
 
+  const targetCount =
+    overrideQuota !== null
+      ? overrideQuota
+      : cfg.pending_batch_count > 0
+      ? cfg.pending_batch_count
+      : cfg.batch_size || 5;
+
+  let hitEndOfChannel = false;
+
   try {
     const sourceId = cfg.main_channel.id;
     const targetId = cfg.target_channel.id;
-    const targetCount = cfg.batch_size || 5;
     let consecutiveErrors = 0;
     const maxScanLimit = initialMsgId + 60;
     const startTime = Date.now();
@@ -318,18 +328,26 @@ async function runPostingBatch(db, manualTrigger = false) {
       } catch (err) {
         consecutiveErrors++;
         currentMsgId++;
-        if (consecutiveErrors >= 25) break;
+        if (consecutiveErrors >= 25) {
+          hitEndOfChannel = true;
+          break;
+        }
       }
     }
 
     return { posted: postedCount, nextId: nextValidMsgId };
   } finally {
+    const remaining = hitEndOfChannel ? 0 : Math.max(0, targetCount - postedCount);
+    const updateFields = { pending_batch_count: remaining };
     if (nextValidMsgId !== initialMsgId) {
-      await db.collection('settings').updateOne(
-        { _id: 'main_config' },
-        { $set: { last_message_id: nextValidMsgId } }
-      ).catch(() => {});
+      updateFields.last_message_id = nextValidMsgId;
     }
+
+    await db.collection('settings').updateOne(
+      { _id: 'main_config' },
+      { $set: updateFields }
+    ).catch(() => {});
+
     await releaseLock(db);
   }
 }
@@ -456,6 +474,7 @@ async function runArchiveRestoreBatch(db, startTime) {
             main_channel: newMain,
             last_message_id: nextStartId,
             archive_last_source_id: nextStartId,
+            pending_batch_count: 0,
             restore_state: {
               is_restoring: false,
               target_id: null,
@@ -653,7 +672,7 @@ bot.command('setid', async (ctx) => {
   const db = await getDb();
   await db.collection('settings').updateOne(
     { _id: 'main_config' },
-    { $set: { last_message_id: newId } }
+    { $set: { last_message_id: newId, pending_batch_count: 0 } }
   );
   await ctx.reply(`✅ Next Post ID set to #${newId}`);
 });
@@ -663,7 +682,7 @@ bot.command('cancel', async (ctx) => {
   const db = await getDb();
   await db.collection('settings').updateOne(
     { _id: 'main_config' },
-    { $set: { admin_state: null, pending_restore: null } }
+    { $set: { admin_state: null, pending_restore: null, pending_batch_count: 0 } }
   );
   await ctx.reply('❌ Action cancelled.', {
     reply_markup: { remove_keyboard: true }
@@ -884,7 +903,7 @@ bot.action('confirm_reset_db', async (ctx) => {
   await db.collection('processed_posts').deleteMany({});
   await db.collection('settings').updateOne(
     { _id: 'main_config' },
-    { $set: { last_message_id: 7, is_locked: false, admin_state: null } }
+    { $set: { last_message_id: 7, pending_batch_count: 0, is_locked: false, admin_state: null } }
   );
 
   await ctx.editMessageText(
@@ -933,8 +952,9 @@ bot.action('admin_post_now', async (ctx) => {
   if (ctx.from.id !== ADMIN_ID) return ctx.answerCbQuery();
   await ctx.answerCbQuery('🚀 Publishing batch...');
   const db = await getDb();
+  const initialCfg = await getConfig(db);
 
-  const result = await runPostingBatch(db, true);
+  const result = await runPostingBatch(db, true, initialCfg.batch_size || 5);
   const cfg = await getConfig(db);
 
   await ctx.editMessageText(renderAdminText(cfg), {
@@ -1125,7 +1145,7 @@ bot.action(/remove_ch_(.+)/, async (ctx) => {
   }).catch(() => {});
 });
 
-// --- Serverless Gateway (Priority Scheduled Posting + Fast Background Archive) ---
+// --- Serverless Gateway (Priority Multi-Cycle Posting + Background Archive) ---
 module.exports = async (req, res) => {
   const startTime = Date.now();
 
@@ -1141,7 +1161,7 @@ module.exports = async (req, res) => {
       const cfg = await getConfig(db);
       let ranScheduledPost = false;
 
-      // PRIORITY 1: Check Scheduled Target Posting
+      // PRIORITY 1A: Check New Scheduled Target Posting
       if (cfg.is_active && (cfg.schedule_times || []).length > 0) {
         const matchedTime = cfg.schedule_times.find((t) => {
           const [tHour, tMin] = t.split(':').map(Number);
@@ -1149,13 +1169,25 @@ module.exports = async (req, res) => {
         });
 
         if (matchedTime && cfg.last_posted_hour !== matchedTime) {
+          const fullBatchSize = cfg.batch_size || 5;
           await db.collection('settings').updateOne(
             { _id: 'main_config' },
-            { $set: { last_posted_hour: matchedTime } }
+            {
+              $set: {
+                last_posted_hour: matchedTime,
+                pending_batch_count: fullBatchSize
+              }
+            }
           );
-          await runPostingBatch(db, false);
+          await runPostingBatch(db, false, fullBatchSize);
           ranScheduledPost = true;
         }
+      }
+
+      // PRIORITY 1B: Continue Pending Multi-Cycle Batch Queue
+      if (!ranScheduledPost && cfg.is_active && (cfg.pending_batch_count || 0) > 0) {
+        await runPostingBatch(db, false);
+        ranScheduledPost = true;
       }
 
       // PRIORITY 2: Skip Archive/Restore during scheduled publish window
