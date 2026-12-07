@@ -25,6 +25,7 @@ async function setupAdminCommands() {
     await bot.telegram.setMyCommands(
       [
         { command: 'admin', description: 'Open Control Dashboard' },
+        { command: 'test2', description: 'Test 1 Random Post on 2nd Channel' },
         { command: 'resetdb', description: 'Reset Database History & ID' },
         { command: 'setid', description: 'Set Custom Message ID' },
         { command: 'cancel', description: 'Cancel Current Action' }
@@ -65,12 +66,17 @@ async function getConfig(db) {
       is_active: true,
       batch_size: 5,
       pending_batch_count: 0,
+      secondary_pending_count: 0,
       schedule_times: ['05:00', '20:00'],
       last_message_id: 7,
       last_posted_hour: null,
       admin_state: null,
       main_channel: { id: DEFAULT_SOURCE_ID, title: 'Hot Lanka V2' },
       target_channel: { id: DEFAULT_TARGET_ID, title: 'VibeLK 🔥' },
+      secondary_target_channel: null, // Kama Lokaya 🔞 (Selected via Manage -> Select 2nd Target)
+      secondary_chunk_cursor: null,
+      secondary_chunk_remaining: 0,
+      secondary_chunk_header: null,
       archive_sync_enabled: true,
       archive_last_source_id: 7,
       archive_count: 0,
@@ -94,6 +100,11 @@ async function getConfig(db) {
     const updates = {};
     if (!cfg.main_channel) updates.main_channel = { id: DEFAULT_SOURCE_ID, title: 'Hot Lanka V2' };
     if (!cfg.target_channel) updates.target_channel = { id: DEFAULT_TARGET_ID, title: 'VibeLK 🔥' };
+    if (cfg.secondary_target_channel === undefined) updates.secondary_target_channel = null;
+    if (cfg.secondary_pending_count === undefined) updates.secondary_pending_count = 0;
+    if (cfg.secondary_chunk_cursor === undefined) updates.secondary_chunk_cursor = null;
+    if (cfg.secondary_chunk_remaining === undefined) updates.secondary_chunk_remaining = 0;
+    if (cfg.secondary_chunk_header === undefined) updates.secondary_chunk_header = null;
     if (cfg.archive_sync_enabled === undefined) updates.archive_sync_enabled = true;
     if (cfg.archive_last_source_id === undefined) updates.archive_last_source_id = cfg.last_message_id || 7;
     if (cfg.archive_count === undefined) updates.archive_count = 0;
@@ -203,9 +214,53 @@ function rebuildHtmlWithEntities(text, entities) {
   return result;
 }
 
+// --- Secondary Channel Helpers (Part Parser, Single URL Extractor & Custom Caption) ---
+const SECONDARY_HEADERS = [
+  'අලුත්ම Collection එක 🔥',
+  'Kama Lokaya New Update 🔞'
+];
+
+function getRandomSecondaryHeader() {
+  return SECONDARY_HEADERS[Math.floor(Math.random() * SECONDARY_HEADERS.length)];
+}
+
+function parsePartNumber(text) {
+  if (!text) return null;
+  const match = text.match(/\bpart\s*[-:#]?\s*0*(\d+)\b/i);
+  if (match) return parseInt(match[1], 10);
+  return null;
+}
+
+function extractFirstButtonUrl(replyMarkup) {
+  if (!replyMarkup || !Array.isArray(replyMarkup.inline_keyboard)) return null;
+  for (const row of replyMarkup.inline_keyboard) {
+    if (!Array.isArray(row)) continue;
+    for (const btn of row) {
+      if (btn && btn.url) return btn.url;
+    }
+  }
+  return null;
+}
+
+function buildSecondaryCaption(rawText, chosenHeader) {
+  const partNum = parsePartNumber(rawText);
+  const headerText = chosenHeader || getRandomSecondaryHeader();
+  const partSuffix = partNum ? ` Part ${partNum}` : '';
+
+  return (
+    `<b>${headerText}</b>${partSuffix}\n\n` +
+    `<blockquote><b>⏳ පැය 24 කින් Video එක සම්පූර්ණයෙන් Channel එකෙන් Delete කරනවා.. ඒක නිසා ඊටකලින් Video එක අරන් තියාගන්න.</b></blockquote>`
+  );
+}
+
 // --- Bridge Processor: Source -> Extract -> Delete Temp -> Target/Archive ---
 async function copyWithExtractedButtons(sourceId, targetId, msgId, options = {}) {
-  const { rebrand = true, silent = false } = options;
+  const {
+    rebrand = true,
+    silent = false,
+    secondaryMode = false,
+    secondaryHeader = null
+  } = options;
 
   const forwarded = await bot.telegram.forwardMessage(
     ADMIN_ID,
@@ -215,28 +270,38 @@ async function copyWithExtractedButtons(sourceId, targetId, msgId, options = {})
   );
 
   let targetMsg = null;
+  let rawText = '';
 
   try {
-    // Skip multi-photo/video albums only when posting to Rebrand Target
-    if (rebrand && forwarded.media_group_id) {
-      return { skippedAlbum: true };
+    rawText = forwarded.caption || forwarded.text || '';
+
+    // Skip multi-photo/video albums when posting to Target channels
+    if ((rebrand || secondaryMode) && forwarded.media_group_id) {
+      return { skippedAlbum: true, rawText };
     }
 
-    const originalMarkup = forwarded.reply_markup || undefined;
-    const rawText = forwarded.caption || forwarded.text || '';
-    const entities = forwarded.caption_entities || forwarded.entities || [];
+    let finalMarkup = forwarded.reply_markup || undefined;
+    let formattedText = '';
 
-    let formattedText = rebuildHtmlWithEntities(rawText, entities);
+    if (secondaryMode) {
+      formattedText = buildSecondaryCaption(rawText, secondaryHeader);
+      const originalUrl = extractFirstButtonUrl(forwarded.reply_markup);
+      finalMarkup = originalUrl
+        ? { inline_keyboard: [[{ text: 'Watch Now 🔞', url: originalUrl }]] }
+        : undefined;
+    } else {
+      const entities = forwarded.caption_entities || forwarded.entities || [];
+      formattedText = rebuildHtmlWithEntities(rawText, entities);
 
-    // Re-brand only for Target channel; keep 100% original for Archive & Restore
-    if (rebrand) {
-      formattedText = formattedText.replace(/Hot Lanka/gi, 'VibeLK');
+      if (rebrand) {
+        formattedText = formattedText.replace(/Hot Lanka/gi, 'VibeLK');
+      }
     }
 
     const postOptions = {
       caption: formattedText,
       parse_mode: 'HTML',
-      reply_markup: originalMarkup,
+      reply_markup: finalMarkup,
       disable_notification: silent
     };
 
@@ -252,14 +317,14 @@ async function copyWithExtractedButtons(sourceId, targetId, msgId, options = {})
     } else if (forwarded.text) {
       targetMsg = await bot.telegram.sendMessage(targetId, formattedText, {
         parse_mode: 'HTML',
-        reply_markup: originalMarkup,
+        reply_markup: finalMarkup,
         disable_notification: silent
       });
     } else {
       targetMsg = await bot.telegram.copyMessage(targetId, sourceId, msgId, {
         caption: formattedText,
         parse_mode: 'HTML',
-        reply_markup: originalMarkup,
+        reply_markup: finalMarkup,
         disable_notification: silent
       });
     }
@@ -267,10 +332,75 @@ async function copyWithExtractedButtons(sourceId, targetId, msgId, options = {})
     await bot.telegram.deleteMessage(ADMIN_ID, forwarded.message_id).catch(() => {});
   }
 
-  return targetMsg;
+  return { targetMsg, rawText };
 }
 
-// --- Priority 1: Multi-Cycle Posting Batch Loop (Zero Pointer Drift) ---
+// --- Smart Random Chunk Helpers (Part 1, 2, 3 Never Split) ---
+async function peekMessagePartNumber(sourceId, msgId) {
+  try {
+    const fwd = await bot.telegram.forwardMessage(
+      ADMIN_ID,
+      sourceId,
+      msgId,
+      { disable_notification: true }
+    );
+    const txt = fwd.caption || fwd.text || '';
+    await bot.telegram.deleteMessage(ADMIN_ID, fwd.message_id).catch(() => {});
+    return { exists: true, partNum: parsePartNumber(txt) };
+  } catch (err) {
+    return { exists: false, partNum: null };
+  }
+}
+
+async function pickSmartRandomStartId(db, sourceId, maxId) {
+  const usedDocs = await db.collection('secondary_posted_posts').find({}).project({ _id: 1 }).toArray();
+  const usedSet = new Set(usedDocs.map((d) => Number(d._id)));
+
+  const candidates = [];
+  for (let id = 7; id <= maxId; id++) {
+    if (!usedSet.has(id)) candidates.push(id);
+  }
+
+  // If all posts have been posted once, reset secondary tracking history cleanly
+  if (candidates.length === 0) {
+    await db.collection('secondary_posted_posts').deleteMany({}).catch(() => {});
+    for (let id = 7; id <= maxId; id++) {
+      candidates.push(id);
+    }
+  }
+
+  if (candidates.length === 0) return 7;
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let pick = candidates[Math.floor(Math.random() * candidates.length)];
+    const info = await peekMessagePartNumber(sourceId, pick);
+    if (!info.exists) continue;
+
+    // If random pick landed on Part 2, Part 3, etc., rewind to Part 1
+    if (info.partNum && info.partNum > 1) {
+      let rewindId = pick - 1;
+      let steps = 0;
+      while (rewindId >= 7 && steps < 10) {
+        const prevInfo = await peekMessagePartNumber(sourceId, rewindId);
+        if (!prevInfo.exists) break;
+        if (prevInfo.partNum === 1) {
+          pick = rewindId;
+          break;
+        }
+        if (!prevInfo.partNum) break;
+        pick = rewindId;
+        rewindId--;
+        steps++;
+      }
+    }
+
+    return pick;
+  }
+
+  return candidates[Math.floor(Math.random() * candidates.length)];
+}
+
+// --- Priority 1: 1st Target Channel Posting Batch Loop (Zero Pointer Drift) ---
 async function runPostingBatch(db, manualTrigger = false, overrideQuota = null) {
   const locked = await acquireLock(db);
   if (!locked) return { posted: 0, busy: true };
@@ -283,7 +413,7 @@ async function runPostingBatch(db, manualTrigger = false, overrideQuota = null) 
 
   const initialMsgId = cfg.last_message_id || 7;
   let currentMsgId = initialMsgId;
-  let nextValidMsgId = initialMsgId; // Advances ONLY when a message actually succeeds/skips
+  let nextValidMsgId = initialMsgId;
   let postedCount = 0;
 
   const targetCount =
@@ -352,7 +482,130 @@ async function runPostingBatch(db, manualTrigger = false, overrideQuota = null) 
   }
 }
 
-// --- Priority 2: Ultra-Fast Background Silent Archive Sync (Zero Pointer Drift) ---
+// --- Priority 2: 2nd Target Channel Smart Random Chunk Batch Loop ---
+async function runSecondaryPostingBatch(db, startTime, manualTestOne = false) {
+  const cfg = await getConfig(db);
+  if (!cfg.secondary_target_channel || !cfg.secondary_target_channel.id) {
+    return { posted: 0, noTarget: true };
+  }
+  if (!cfg.is_active && !manualTestOne) {
+    return { posted: 0 };
+  }
+
+  const locked = await acquireLock(db);
+  if (!locked) return { posted: 0, busy: true };
+
+  let cursor = cfg.secondary_chunk_cursor;
+  let chunkRemaining = cfg.secondary_chunk_remaining || 0;
+  let chunkHeader = cfg.secondary_chunk_header || getRandomSecondaryHeader();
+  let pendingCount = manualTestOne ? 1 : (cfg.secondary_pending_count || 0);
+  let postedCount = 0;
+  let lastPostedId = null;
+
+  try {
+    const sourceId = cfg.main_channel.id;
+    const targetId = cfg.secondary_target_channel.id;
+    const maxArchiveId = Math.max(
+      cfg.archive_last_source_id || 7,
+      cfg.last_message_id || 7,
+      20
+    );
+
+    if (!cursor || chunkRemaining <= 0) {
+      cursor = await pickSmartRandomStartId(db, sourceId, maxArchiveId);
+      chunkRemaining = Math.max(cfg.batch_size || 5, 10);
+      chunkHeader = getRandomSecondaryHeader();
+    }
+
+    let consecutiveErrors = 0;
+    let lastPostedPartNum = null;
+
+    while (pendingCount > 0 && Date.now() - startTime < 8200) {
+      if (chunkRemaining <= 0) {
+        // Smart End Extension: If last post was part of a series (Part 1, 2...), check if next post continues it
+        if (lastPostedPartNum !== null) {
+          const nextPeek = await peekMessagePartNumber(sourceId, cursor);
+          if (nextPeek.exists && nextPeek.partNum && nextPeek.partNum > lastPostedPartNum) {
+            chunkRemaining = 1; // Extend chunk so Part 1, 2, 3 never split!
+          } else {
+            cursor = await pickSmartRandomStartId(db, sourceId, maxArchiveId);
+            chunkRemaining = Math.max(cfg.batch_size || 5, 10);
+            chunkHeader = getRandomSecondaryHeader();
+            lastPostedPartNum = null;
+          }
+        } else {
+          cursor = await pickSmartRandomStartId(db, sourceId, maxArchiveId);
+          chunkRemaining = Math.max(cfg.batch_size || 5, 10);
+          chunkHeader = getRandomSecondaryHeader();
+        }
+      }
+
+      try {
+        const res = await copyWithExtractedButtons(sourceId, targetId, cursor, {
+          rebrand: false,
+          silent: false,
+          secondaryMode: true,
+          secondaryHeader: chunkHeader
+        });
+
+        await db.collection('secondary_posted_posts').insertOne({
+          _id: cursor,
+          posted_at: new Date(),
+          skipped: Boolean(res && res.skippedAlbum)
+        }).catch(() => {});
+
+        if (!res || !res.skippedAlbum) {
+          postedCount++;
+          pendingCount--;
+          chunkRemaining--;
+          lastPostedId = cursor;
+
+          const currentPart = parsePartNumber(res ? res.rawText : '');
+          lastPostedPartNum = currentPart;
+
+          // Rotate header between unrelated posts while keeping same header inside a Part 1, 2, 3 series
+          if (!currentPart) {
+            chunkHeader = getRandomSecondaryHeader();
+          }
+        }
+
+        consecutiveErrors = 0;
+        cursor++;
+        await sleep(200);
+      } catch (err) {
+        consecutiveErrors++;
+        cursor++;
+        if (consecutiveErrors >= 15) {
+          // Hit gap/end of channel -> jump to a fresh random chunk
+          cursor = await pickSmartRandomStartId(db, sourceId, maxArchiveId);
+          chunkRemaining = Math.max(cfg.batch_size || 5, 10);
+          chunkHeader = getRandomSecondaryHeader();
+          consecutiveErrors = 0;
+        }
+      }
+    }
+
+    return { posted: postedCount, lastId: lastPostedId };
+  } finally {
+    const updateFields = {
+      secondary_chunk_cursor: cursor,
+      secondary_chunk_remaining: Math.max(0, chunkRemaining),
+      secondary_chunk_header: chunkHeader
+    };
+    if (!manualTestOne) {
+      updateFields.secondary_pending_count = Math.max(0, pendingCount);
+    }
+
+    await db.collection('settings').updateOne(
+      { _id: 'main_config' },
+      { $set: updateFields }
+    ).catch(() => {});
+
+    await releaseLock(db);
+  }
+}
+
+// --- Priority 3: Ultra-Fast Background Silent Archive Sync (Zero Pointer Drift) ---
 async function runArchiveSyncBatch(db, startTime) {
   const cfg = await getConfig(db);
   if (!cfg.archive_sync_enabled) return;
@@ -362,7 +615,7 @@ async function runArchiveSyncBatch(db, startTime) {
 
   const initialSrcId = cfg.archive_last_source_id || 7;
   let currentSrcId = initialSrcId;
-  let nextValidSrcId = initialSrcId; // Advances ONLY when a post actually backs up
+  let nextValidSrcId = initialSrcId;
   let syncedInBatch = 0;
 
   try {
@@ -408,7 +661,7 @@ async function runArchiveSyncBatch(db, startTime) {
   }
 }
 
-// --- Priority 2B: Fast Disaster Recovery Restore Worker (Archive -> New Main with Auto-ID Sync) ---
+// --- Priority 3B: Fast Disaster Recovery Restore Worker ---
 async function runArchiveRestoreBatch(db, startTime) {
   const cfg = await getConfig(db);
   const rState = cfg.restore_state;
@@ -429,15 +682,15 @@ async function runArchiveRestoreBatch(db, startTime) {
 
     while (restoredInBatch < 10 && Date.now() - startTime < 8500) {
       try {
-        const sentMsg = await copyWithExtractedButtons(
+        const res = await copyWithExtractedButtons(
           ARCHIVE_CHANNEL_ID,
           rState.target_id,
           archiveId,
           { rebrand: false, silent: true }
         );
 
-        if (sentMsg && sentMsg.message_id) {
-          lastRestoredDestId = sentMsg.message_id;
+        if (res && res.targetMsg && res.targetMsg.message_id) {
+          lastRestoredDestId = res.targetMsg.message_id;
         }
 
         restoredInBatch++;
@@ -528,12 +781,16 @@ bot.on('chat_join_request', async (ctx) => {
   } catch (e) {}
 });
 
-// --- UI Renderers & Keyboards (Simple English) ---
+// --- UI Renderers & Keyboards (Clean Dashboard) ---
 function renderAdminText(cfg) {
   const timesStr = (cfg.schedule_times || []).join(', ') || 'None';
   const archiveState = cfg.archive_sync_enabled
     ? `🟢 Synced (${cfg.archive_count || 0} Posts)`
     : `🔴 OFF (${cfg.archive_count || 0} Posts)`;
+
+  const target2Title = cfg.secondary_target_channel
+    ? cfg.secondary_target_channel.title
+    : 'Not Set';
 
   let restoreLine = '';
   if (cfg.restore_state && cfg.restore_state.is_restoring) {
@@ -544,7 +801,8 @@ function renderAdminText(cfg) {
     `⚙️ <b>CONTROL PANEL</b>\n\n` +
     `📊 <b>Status:</b> ${cfg.is_active ? '🟢 ACTIVE' : '🔴 PAUSED'}\n` +
     `📥 <b>Main:</b> ${cfg.main_channel.title}\n` +
-    `📤 <b>Target:</b> ${cfg.target_channel.title}\n` +
+    `📤 <b>Target 1:</b> ${cfg.target_channel.title}\n` +
+    `🎲 <b>Target 2:</b> ${target2Title}\n` +
     `🗄️ <b>Archive:</b> ${archiveState}\n` +
     `📦 <b>Batch:</b> ${cfg.batch_size} | ⏰ ${timesStr}\n` +
     `📌 <b>Next ID:</b> #${cfg.last_message_id || 7}` +
@@ -572,30 +830,47 @@ function getAdminKeyboard(cfg) {
 }
 
 function renderManageText(cfg) {
+  const target2Title = cfg.secondary_target_channel
+    ? `${cfg.secondary_target_channel.title} (Random Chunk)`
+    : 'Not Set';
+
   return (
     `⚙️ <b>MANAGE CHANNELS & ARCHIVE</b>\n\n` +
     `📥 <b>Main:</b> ${cfg.main_channel.title}\n` +
-    `📤 <b>Target:</b> ${cfg.target_channel.title}\n` +
+    `📤 <b>Target 1:</b> ${cfg.target_channel.title}\n` +
+    `🎲 <b>Target 2:</b> ${target2Title}\n` +
     `🗄️ <b>Archive Sync:</b> ${cfg.archive_sync_enabled ? '🟢 ON (Silent)' : '🔴 OFF'}\n` +
     `💾 <b>Saved Posts:</b> ${cfg.archive_count || 0}`
   );
 }
 
 function getManageKeyboard(cfg) {
-  return Markup.inlineKeyboard([
+  const rows = [
     [
       Markup.button.callback('📥 Select Main', 'pick_ch_main'),
-      Markup.button.callback('📤 Select Target', 'pick_ch_target')
+      Markup.button.callback('📤 Select Target 1', 'pick_ch_target')
     ],
     [
-      Markup.button.callback(
-        `🗄️ Archive Sync: ${cfg.archive_sync_enabled ? '🟢 ON' : '🔴 OFF'}`,
-        'toggle_archive_sync'
-      )
-    ],
-    [Markup.button.callback('♻️ Restore Archive', 'pick_ch_restore')],
-    [Markup.button.callback('🔙 Back', 'admin_refresh')]
+      Markup.button.callback('🎲 Select 2nd Target', 'pick_ch_target2')
+    ]
+  ];
+
+  if (cfg.secondary_target_channel) {
+    rows.push([
+      Markup.button.callback('🗑 Remove 2nd Target', 'remove_ch_target2')
+    ]);
+  }
+
+  rows.push([
+    Markup.button.callback(
+      `🗄️ Archive Sync: ${cfg.archive_sync_enabled ? '🟢 ON' : '🔴 OFF'}`,
+      'toggle_archive_sync'
+    )
   ]);
+  rows.push([Markup.button.callback('♻️ Restore Archive', 'pick_ch_restore')]);
+  rows.push([Markup.button.callback('🔙 Back', 'admin_refresh')]);
+
+  return Markup.inlineKeyboard(rows);
 }
 
 function getTimesKeyboard(times) {
@@ -647,6 +922,39 @@ bot.command('admin', async (ctx) => {
   });
 });
 
+bot.command('test2', async (ctx) => {
+  if (ctx.from.id !== ADMIN_ID) return;
+  await setupAdminCommands();
+  const db = await getDb();
+  const cfg = await getConfig(db);
+
+  if (!cfg.secondary_target_channel || !cfg.secondary_target_channel.id) {
+    return ctx.reply(
+      '⚠️ 2nd Target Channel is not set yet. Go to <b>⚙️ Manage -> 🎲 Select 2nd Target</b> first.',
+      { parse_mode: 'HTML' }
+    );
+  }
+
+  const waitMsg = await ctx.reply(
+    `⏳ Sending 1 random test post to <b>${cfg.secondary_target_channel.title}</b>...`,
+    { parse_mode: 'HTML' }
+  );
+
+  const res = await runSecondaryPostingBatch(db, Date.now(), true);
+  await ctx.telegram.deleteMessage(ADMIN_ID, waitMsg.message_id).catch(() => {});
+
+  if (res.busy) {
+    return ctx.reply('⏳ Another task is currently running. Please try /test2 again in a few seconds.');
+  }
+  if (res.posted > 0) {
+    return ctx.reply(
+      `✅ Test post (#${res.lastId}) published to <b>${cfg.secondary_target_channel.title}</b>!`,
+      { parse_mode: 'HTML' }
+    );
+  }
+  return ctx.reply('⚠️ Could not find a valid post to test. Please try /test2 again.');
+});
+
 bot.command('resetdb', async (ctx) => {
   if (ctx.from.id !== ADMIN_ID) return;
   await setupAdminCommands();
@@ -682,7 +990,14 @@ bot.command('cancel', async (ctx) => {
   const db = await getDb();
   await db.collection('settings').updateOne(
     { _id: 'main_config' },
-    { $set: { admin_state: null, pending_restore: null, pending_batch_count: 0 } }
+    {
+      $set: {
+        admin_state: null,
+        pending_restore: null,
+        pending_batch_count: 0,
+        secondary_pending_count: 0
+      }
+    }
   );
   await ctx.reply('❌ Action cancelled.', {
     reply_markup: { remove_keyboard: true }
@@ -730,7 +1045,7 @@ bot.on('message', async (ctx, next) => {
         { $set: { target_channel: { id: chId, title: chTitle } } }
       );
       const cfg = await getConfig(db);
-      await ctx.reply(`✅ Target Channel updated to: <b>${chTitle}</b>`, {
+      await ctx.reply(`✅ Target 1 updated to: <b>${chTitle}</b>`, {
         parse_mode: 'HTML',
         reply_markup: { remove_keyboard: true }
       });
@@ -776,6 +1091,32 @@ bot.on('message', async (ctx, next) => {
       await ctx.replyWithHTML(renderAdminText(cfg), getAdminKeyboard(cfg));
       return;
     }
+
+    if (reqId === 5) {
+      await db.collection('settings').updateOne(
+        { _id: 'main_config' },
+        {
+          $set: {
+            secondary_target_channel: { id: chId, title: chTitle },
+            secondary_chunk_cursor: null,
+            secondary_chunk_remaining: 0
+          },
+          $addToSet: {
+            approved_channels: { id: chId, title: chTitle }
+          }
+        }
+      );
+      const cfg = await getConfig(db);
+      await ctx.reply(
+        `✅ 2nd Target Channel set to: <b>${chTitle}</b> (Smart Random Chunk Mode)\n💡 Send <code>/test2</code> anytime to test 1 post immediately!`,
+        {
+          parse_mode: 'HTML',
+          reply_markup: { remove_keyboard: true }
+        }
+      );
+      await ctx.replyWithHTML(renderManageText(cfg), getManageKeyboard(cfg));
+      return;
+    }
   }
   return next();
 });
@@ -808,8 +1149,40 @@ bot.action('pick_ch_target', async (ctx) => {
   await promptNativeChannelPicker(
     ctx,
     2,
-    '📤 <b>SELECT TARGET CHANNEL</b>\n\nTap the button below to pick a channel from your list:'
+    '📤 <b>SELECT TARGET 1 CHANNEL</b>\n\nTap the button below to pick a channel from your list:'
   );
+});
+
+bot.action('pick_ch_target2', async (ctx) => {
+  if (ctx.from.id !== ADMIN_ID) return ctx.answerCbQuery();
+  await ctx.answerCbQuery();
+  await promptNativeChannelPicker(
+    ctx,
+    5,
+    '🎲 <b>SELECT 2ND TARGET CHANNEL</b>\n\nTap the button below to pick your 2nd channel (Smart Random Chunk Mode):'
+  );
+});
+
+bot.action('remove_ch_target2', async (ctx) => {
+  if (ctx.from.id !== ADMIN_ID) return ctx.answerCbQuery();
+  const db = await getDb();
+  await db.collection('settings').updateOne(
+    { _id: 'main_config' },
+    {
+      $set: {
+        secondary_target_channel: null,
+        secondary_pending_count: 0,
+        secondary_chunk_cursor: null,
+        secondary_chunk_remaining: 0
+      }
+    }
+  );
+  const cfg = await getConfig(db);
+  await ctx.editMessageText(renderManageText(cfg), {
+    parse_mode: 'HTML',
+    ...getManageKeyboard(cfg)
+  }).catch(() => {});
+  await ctx.answerCbQuery('2nd Target Removed');
 });
 
 bot.action('pick_ch_restore', async (ctx) => {
@@ -901,9 +1274,20 @@ bot.action('confirm_reset_db', async (ctx) => {
   const db = await getDb();
 
   await db.collection('processed_posts').deleteMany({});
+  await db.collection('secondary_posted_posts').deleteMany({});
   await db.collection('settings').updateOne(
     { _id: 'main_config' },
-    { $set: { last_message_id: 7, pending_batch_count: 0, is_locked: false, admin_state: null } }
+    {
+      $set: {
+        last_message_id: 7,
+        pending_batch_count: 0,
+        secondary_pending_count: 0,
+        secondary_chunk_cursor: null,
+        secondary_chunk_remaining: 0,
+        is_locked: false,
+        admin_state: null
+      }
+    }
   );
 
   await ctx.editMessageText(
@@ -953,8 +1337,17 @@ bot.action('admin_post_now', async (ctx) => {
   await ctx.answerCbQuery('🚀 Publishing batch...');
   const db = await getDb();
   const initialCfg = await getConfig(db);
+  const fullBatchSize = initialCfg.batch_size || 5;
 
-  const result = await runPostingBatch(db, true, initialCfg.batch_size || 5);
+  // Queue 2nd Target batch so it publishes cleanly right after Target 1 finishes
+  if (initialCfg.secondary_target_channel && initialCfg.secondary_target_channel.id) {
+    await db.collection('settings').updateOne(
+      { _id: 'main_config' },
+      { $set: { secondary_pending_count: fullBatchSize } }
+    );
+  }
+
+  const result = await runPostingBatch(db, true, fullBatchSize);
   const cfg = await getConfig(db);
 
   await ctx.editMessageText(renderAdminText(cfg), {
@@ -965,8 +1358,12 @@ bot.action('admin_post_now', async (ctx) => {
   if (result.busy) {
     await ctx.reply('⏳ Another task is currently running. Please try again in a few seconds.');
   } else if (result.posted > 0) {
+    const ch2Note =
+      cfg.secondary_target_channel && cfg.secondary_target_channel.id
+        ? `\n🎲 <b>${cfg.secondary_target_channel.title}</b> batch queued next!`
+        : '';
     await ctx.reply(
-      `✅ Published <b>${result.posted}</b> posts to <b>${cfg.target_channel.title}</b>! (Next ID: #${result.nextId})`,
+      `✅ Published <b>${result.posted}</b> posts to <b>${cfg.target_channel.title}</b>! (Next ID: #${result.nextId})${ch2Note}`,
       { parse_mode: 'HTML' }
     );
   } else {
@@ -1145,7 +1542,7 @@ bot.action(/remove_ch_(.+)/, async (ctx) => {
   }).catch(() => {});
 });
 
-// --- Serverless Gateway (Priority Multi-Cycle Posting + Background Archive) ---
+// --- Serverless Gateway (Priority 1: Target 1 -> Priority 2: Target 2 -> Priority 3: Archive) ---
 module.exports = async (req, res) => {
   const startTime = Date.now();
 
@@ -1170,12 +1567,15 @@ module.exports = async (req, res) => {
 
         if (matchedTime && cfg.last_posted_hour !== matchedTime) {
           const fullBatchSize = cfg.batch_size || 5;
+          const hasTarget2 = Boolean(cfg.secondary_target_channel && cfg.secondary_target_channel.id);
+
           await db.collection('settings').updateOne(
             { _id: 'main_config' },
             {
               $set: {
                 last_posted_hour: matchedTime,
-                pending_batch_count: fullBatchSize
+                pending_batch_count: fullBatchSize,
+                secondary_pending_count: hasTarget2 ? fullBatchSize : 0
               }
             }
           );
@@ -1184,13 +1584,26 @@ module.exports = async (req, res) => {
         }
       }
 
-      // PRIORITY 1B: Continue Pending Multi-Cycle Batch Queue
+      // PRIORITY 1B: Continue Pending Multi-Cycle Batch Queue for Target 1
       if (!ranScheduledPost && cfg.is_active && (cfg.pending_batch_count || 0) > 0) {
         await runPostingBatch(db, false);
         ranScheduledPost = true;
       }
 
-      // PRIORITY 2: Skip Archive/Restore during scheduled publish window
+      // PRIORITY 2: Run 2nd Target Channel (Smart Random Chunk) ONLY after Target 1 finishes 100%
+      if (
+        !ranScheduledPost &&
+        cfg.is_active &&
+        (cfg.pending_batch_count || 0) === 0 &&
+        (cfg.secondary_pending_count || 0) > 0 &&
+        cfg.secondary_target_channel &&
+        cfg.secondary_target_channel.id
+      ) {
+        await runSecondaryPostingBatch(db, startTime, false);
+        ranScheduledPost = true;
+      }
+
+      // PRIORITY 3: Skip Archive/Restore during scheduled publish window
       if (!ranScheduledPost) {
         if (cfg.restore_state && cfg.restore_state.is_restoring) {
           await runArchiveRestoreBatch(db, startTime);
