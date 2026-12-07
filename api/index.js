@@ -831,7 +831,7 @@ function getAdminKeyboard(cfg) {
 
 function renderManageText(cfg) {
   const target2Title = cfg.secondary_target_channel
-    ? `${cfg.secondary_target_channel.title} (Random Chunk)`
+    ? `${cfg.secondary_target_channel.title}`
     : 'Not Set';
 
   return (
