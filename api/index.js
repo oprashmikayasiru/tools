@@ -250,9 +250,9 @@ function buildSecondaryCaption(rawText, chosenHeader) {
   return (
     `<b>${headerText}</b>${partSuffix}\n\n` +
     `😤 <b>කරදර Ads බලලා එපාවෙලාද?</b>\n` +
-    `🎬 <b>Ads නැතුව Videos 2500+ Direct බලන්න කැමතිද?</b>\n` +
+    `🎬 <b>Ads නැතුව Videos 2500+ Direct බලන්න</b>\n` +
     `💎 <b>Lifetime රු.500 ක් විතරයි!</b>\n` +
-    `📩 <b>එහෙනම් දැන්ම <a href="https://t.me/LankaAdmin_bot">@LankaAdmin</a> ට Msg එකක් දාන්න</b> ✨`
+    `📩 <b>දැන්ම <a href="https://t.me/LankaAdmin_bot">@LankaAdmin</a> ට Msg එකක් දාන්න</b> ✨`
   );
 }
 
