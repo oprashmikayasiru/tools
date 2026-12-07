@@ -249,7 +249,9 @@ function buildSecondaryCaption(rawText, chosenHeader) {
 
   return (
     `<b>${headerText}</b>${partSuffix}\n\n` +
-    `<blockquote><b>⏳ පැය 24 කින් Video එක සම්පූර්ණයෙන් Channel එකෙන් Delete කරනවා.. ඒක නිසා ඊටකලින් Video එක අරන් තියාගන්න.</b></blockquote>`
+    `• කරදර Ads බලලා එපාවෙලාද? 😩\n` +
+    `• Ads නැතුව Videos 2500+ බලන්න කැමතිද? 🎬\n` +
+    `• එහෙනම් @LankaAdmin_bot ට Msg එකක් දාන්න 📩`
   );
 }
 
