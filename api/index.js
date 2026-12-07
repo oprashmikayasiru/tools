@@ -249,9 +249,10 @@ function buildSecondaryCaption(rawText, chosenHeader) {
 
   return (
     `<b>${headerText}</b>${partSuffix}\n\n` +
-    `• කරදර Ads බලලා එපාවෙලාද? 😩\n` +
-    `• Ads නැතුව Videos 2500+ බලන්න කැමතිද? 🎬\n` +
-    `• එහෙනම් @LankaAdmin_bot ට Msg එකක් දාන්න 📩`
+    `😤 <b>කරදර Ads බලලා එපාවෙලාද?</b>\n` +
+    `🎬 <b>Ads නැතුව Videos 2500+ Direct බලන්න කැමතිද?</b>\n` +
+    `💎 <b>Lifetime රු.500 ක් විතරයි!</b>\n` +
+    `📩 <b>එහෙනම් දැන්ම @LankaAdmin_bot ට Msg එකක් දාන්න</b> ✨`
   );
 }
 
