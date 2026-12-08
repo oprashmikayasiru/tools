@@ -290,7 +290,7 @@ async function copyWithExtractedButtons(sourceId, targetId, msgId, options = {})
       formattedText = buildSecondaryCaption(rawText, secondaryHeader);
       const originalUrl = extractFirstButtonUrl(forwarded.reply_markup);
       finalMarkup = originalUrl
-        ? { inline_keyboard: [[{ text: 'Watch Now 🔞', url: originalUrl }]] }
+        ? { inline_keyboard: [[{ text: 'ඔක්කොම බලන්න 🤤🔞', url: originalUrl }]] }
         : undefined;
     } else {
       const entities = forwarded.caption_entities || forwarded.entities || [];
