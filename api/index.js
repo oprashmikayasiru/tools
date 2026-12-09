@@ -26,6 +26,7 @@ async function setupAdminCommands() {
       [
         { command: 'admin', description: 'Open Control Dashboard' },
         { command: 'test2', description: 'Test 1 Random Post on 2nd Channel' },
+        { command: 'nocaption', description: 'Toggle 2nd Channel Media-Only Mode' },
         { command: 'resetdb', description: 'Reset Database History & ID' },
         { command: 'setid', description: 'Set Custom Message ID' },
         { command: 'cancel', description: 'Cancel Current Action' }
@@ -77,6 +78,7 @@ async function getConfig(db) {
       secondary_chunk_cursor: null,
       secondary_chunk_remaining: 0,
       secondary_chunk_header: null,
+      secondary_no_caption: false,
       archive_sync_enabled: true,
       archive_last_source_id: 7,
       archive_count: 0,
@@ -105,6 +107,7 @@ async function getConfig(db) {
     if (cfg.secondary_chunk_cursor === undefined) updates.secondary_chunk_cursor = null;
     if (cfg.secondary_chunk_remaining === undefined) updates.secondary_chunk_remaining = 0;
     if (cfg.secondary_chunk_header === undefined) updates.secondary_chunk_header = null;
+    if (cfg.secondary_no_caption === undefined) updates.secondary_no_caption = false;
     if (cfg.archive_sync_enabled === undefined) updates.archive_sync_enabled = true;
     if (cfg.archive_last_source_id === undefined) updates.archive_last_source_id = cfg.last_message_id || 7;
     if (cfg.archive_count === undefined) updates.archive_count = 0;
@@ -262,7 +265,8 @@ async function copyWithExtractedButtons(sourceId, targetId, msgId, options = {})
     rebrand = true,
     silent = false,
     secondaryMode = false,
-    secondaryHeader = null
+    secondaryHeader = null,
+    secondaryNoCaption = false
   } = options;
 
   const forwarded = await bot.telegram.forwardMessage(
@@ -287,7 +291,20 @@ async function copyWithExtractedButtons(sourceId, targetId, msgId, options = {})
     let formattedText = '';
 
     if (secondaryMode) {
-      formattedText = buildSecondaryCaption(rawText, secondaryHeader);
+      if (secondaryNoCaption) {
+        const hasMedia = Boolean(
+          (forwarded.photo && forwarded.photo.length > 0) ||
+          forwarded.video ||
+          forwarded.document ||
+          forwarded.animation
+        );
+        if (!hasMedia) {
+          return { skippedAlbum: true, rawText };
+        }
+        formattedText = '';
+      } else {
+        formattedText = buildSecondaryCaption(rawText, secondaryHeader);
+      }
       const originalUrl = extractFirstButtonUrl(forwarded.reply_markup);
       finalMarkup = originalUrl
         ? { inline_keyboard: [[{ text: 'ඔක්කොම බලන්න 🤤🔞', url: originalUrl }]] }
@@ -548,7 +565,8 @@ async function runSecondaryPostingBatch(db, startTime, manualTestOne = false) {
           rebrand: false,
           silent: false,
           secondaryMode: true,
-          secondaryHeader: chunkHeader
+          secondaryHeader: chunkHeader,
+          secondaryNoCaption: Boolean(cfg.secondary_no_caption)
         });
 
         await db.collection('secondary_posted_posts').insertOne({
@@ -792,7 +810,7 @@ function renderAdminText(cfg) {
     : `🔴 OFF (${cfg.archive_count || 0} Posts)`;
 
   const target2Title = cfg.secondary_target_channel
-    ? cfg.secondary_target_channel.title
+    ? `${cfg.secondary_target_channel.title}${cfg.secondary_no_caption ? ' (Media Only)' : ''}`
     : 'Not Set';
 
   let restoreLine = '';
@@ -956,6 +974,31 @@ bot.command('test2', async (ctx) => {
     );
   }
   return ctx.reply('⚠️ Could not find a valid post to test. Please try /test2 again.');
+});
+
+bot.command('nocaption', async (ctx) => {
+  if (ctx.from.id !== ADMIN_ID) return;
+  await setupAdminCommands();
+  const db = await getDb();
+  const cfg = await getConfig(db);
+  const nextState = !cfg.secondary_no_caption;
+
+  await db.collection('settings').updateOne(
+    { _id: 'main_config' },
+    { $set: { secondary_no_caption: nextState } }
+  );
+
+  if (nextState) {
+    await ctx.reply(
+      '🟢 <b>No-Caption Mode: ON</b>\n\n2nd Channel එකට දැන් Caption text නැතුව <b>Image/Video එකයි Link Button එකයි විතරක්</b> යනවා.',
+      { parse_mode: 'HTML' }
+    );
+  } else {
+    await ctx.reply(
+      '🔴 <b>No-Caption Mode: OFF</b>\n\n2nd Channel එකට සුපුරුදු <b>Custom Caption + Quote Box + Button</b> විදියට යනවා.',
+      { parse_mode: 'HTML' }
+    );
+  }
 });
 
 bot.command('resetdb', async (ctx) => {
