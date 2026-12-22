@@ -5,6 +5,8 @@ const { MongoClient } = require('mongodb');
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const MONGODB_URI = process.env.MONGODB_URI;
 const ADMIN_ID = Number(process.env.ADMIN_ID) || 5411921025;
+const CHAIN_SECRET = process.env.CHAIN_SECRET || 'vibelk_chain_default_secret';
+const SELF_URL = process.env.SELF_URL || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '');
 
 // Default Channel IDs
 const DEFAULT_SOURCE_ID = -1004309315754; // Hot Lanka V2
@@ -57,6 +59,46 @@ async function getDb() {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// --- Self-Trigger Auto-Chain Helper ---
+function getBaseUrl(req) {
+  if (SELF_URL) return SELF_URL.replace(/\/+$/, '');
+  if (req && req.headers && req.headers.host) {
+    const proto = req.headers['x-forwarded-proto'] || 'https';
+    return `${proto}://${req.headers.host}`;
+  }
+  return '';
+}
+
+async function triggerNextChain(req, db) {
+  try {
+    const baseUrl = getBaseUrl(req);
+    if (!baseUrl) return false;
+
+    const cfg = await getConfig(db);
+    const hasPending1 = (cfg.pending_batch_count || 0) > 0;
+    const hasPending2 =
+      Boolean(cfg.secondary_target_channel && cfg.secondary_target_channel.id) &&
+      (cfg.secondary_pending_count || 0) > 0;
+
+    if (!cfg.is_active || (!hasPending1 && !hasPending2)) {
+      return false;
+    }
+
+    // Brief cooldown to avoid Telegram 429 flood limits
+    await sleep(600);
+
+    const url = `${baseUrl}/api/index?chain=1&secret=${encodeURIComponent(CHAIN_SECRET)}`;
+    // Fire with a short timeout so current invocation finishes cleanly
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    await fetch(url, { method: 'GET', signal: controller.signal }).catch(() => {});
+    clearTimeout(timer);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
 
 // --- Configuration Initialization & Migration ---
 async function getConfig(db) {
@@ -301,7 +343,8 @@ async function copyWithExtractedButtons(sourceId, targetId, msgId, options = {})
         if (!hasMedia) {
           return { skippedAlbum: true, rawText };
         }
-        formattedText = '';
+        const partNum = parsePartNumber(rawText);
+        formattedText = partNum ? `📌 <b>Part ${partNum}</b>` : '';
       } else {
         formattedText = buildSecondaryCaption(rawText, secondaryHeader);
       }
@@ -423,12 +466,12 @@ async function pickSmartRandomStartId(db, sourceId, maxId) {
 // --- Priority 1: 1st Target Channel Posting Batch Loop (Zero Pointer Drift) ---
 async function runPostingBatch(db, manualTrigger = false, overrideQuota = null) {
   const locked = await acquireLock(db);
-  if (!locked) return { posted: 0, busy: true };
+  if (!locked) return { posted: 0, busy: true, remaining: 0 };
 
   const cfg = await getConfig(db);
   if (!cfg.is_active && !manualTrigger) {
     await releaseLock(db);
-    return { posted: 0 };
+    return { posted: 0, remaining: 0 };
   }
 
   const initialMsgId = cfg.last_message_id || 7;
@@ -453,7 +496,7 @@ async function runPostingBatch(db, manualTrigger = false, overrideQuota = null) 
     const startTime = Date.now();
 
     while (postedCount < targetCount && currentMsgId < maxScanLimit) {
-      if (Date.now() - startTime > 8500) break;
+      if (Date.now() - startTime > 7500) break;
 
       try {
         const res = await copyWithExtractedButtons(sourceId, targetId, currentMsgId, {
@@ -476,6 +519,10 @@ async function runPostingBatch(db, manualTrigger = false, overrideQuota = null) 
 
         await sleep(200);
       } catch (err) {
+        const errMsg = String(err.message || '');
+        if (errMsg.includes('429') || errMsg.includes('Too Many Requests')) {
+          break;
+        }
         consecutiveErrors++;
         currentMsgId++;
         if (consecutiveErrors >= 25) {
@@ -485,7 +532,8 @@ async function runPostingBatch(db, manualTrigger = false, overrideQuota = null) 
       }
     }
 
-    return { posted: postedCount, nextId: nextValidMsgId };
+    const remaining = hitEndOfChannel ? 0 : Math.max(0, targetCount - postedCount);
+    return { posted: postedCount, nextId: nextValidMsgId, remaining, hitEnd: hitEndOfChannel };
   } finally {
     const remaining = hitEndOfChannel ? 0 : Math.max(0, targetCount - postedCount);
     const updateFields = { pending_batch_count: remaining };
@@ -506,14 +554,14 @@ async function runPostingBatch(db, manualTrigger = false, overrideQuota = null) 
 async function runSecondaryPostingBatch(db, startTime, manualTestOne = false) {
   const cfg = await getConfig(db);
   if (!cfg.secondary_target_channel || !cfg.secondary_target_channel.id) {
-    return { posted: 0, noTarget: true };
+    return { posted: 0, noTarget: true, remaining: 0 };
   }
   if (!cfg.is_active && !manualTestOne) {
-    return { posted: 0 };
+    return { posted: 0, remaining: 0 };
   }
 
   const locked = await acquireLock(db);
-  if (!locked) return { posted: 0, busy: true };
+  if (!locked) return { posted: 0, busy: true, remaining: 0 };
 
   let cursor = cfg.secondary_chunk_cursor;
   let chunkRemaining = cfg.secondary_chunk_remaining || 0;
@@ -540,7 +588,7 @@ async function runSecondaryPostingBatch(db, startTime, manualTestOne = false) {
     let consecutiveErrors = 0;
     let lastPostedPartNum = null;
 
-    while (pendingCount > 0 && Date.now() - startTime < 8200) {
+    while (pendingCount > 0 && Date.now() - startTime < 7500) {
       if (chunkRemaining <= 0) {
         // Smart End Extension: If last post was part of a series (Part 1, 2...), check if next post continues it
         if (lastPostedPartNum !== null) {
@@ -594,6 +642,10 @@ async function runSecondaryPostingBatch(db, startTime, manualTestOne = false) {
         cursor++;
         await sleep(200);
       } catch (err) {
+        const errMsg = String(err.message || '');
+        if (errMsg.includes('429') || errMsg.includes('Too Many Requests')) {
+          break;
+        }
         consecutiveErrors++;
         cursor++;
         if (consecutiveErrors >= 15) {
@@ -606,7 +658,7 @@ async function runSecondaryPostingBatch(db, startTime, manualTestOne = false) {
       }
     }
 
-    return { posted: postedCount, lastId: lastPostedId };
+    return { posted: postedCount, lastId: lastPostedId, remaining: Math.max(0, pendingCount) };
   } finally {
     const updateFields = {
       secondary_chunk_cursor: cursor,
@@ -643,7 +695,7 @@ async function runArchiveSyncBatch(db, startTime) {
     const sourceId = cfg.main_channel.id;
     let consecutiveErrors = 0;
 
-    while (syncedInBatch < 10 && Date.now() - startTime < 8500) {
+    while (syncedInBatch < 10 && Date.now() - startTime < 8000) {
       try {
         await copyWithExtractedButtons(
           sourceId,
@@ -701,7 +753,7 @@ async function runArchiveRestoreBatch(db, startTime) {
   try {
     let consecutiveErrors = 0;
 
-    while (restoredInBatch < 10 && Date.now() - startTime < 8500) {
+    while (restoredInBatch < 10 && Date.now() - startTime < 8000) {
       try {
         const res = await copyWithExtractedButtons(
           ARCHIVE_CHANNEL_ID,
@@ -990,7 +1042,7 @@ bot.command('nocaption', async (ctx) => {
 
   if (nextState) {
     await ctx.reply(
-      '🟢 <b>No-Caption Mode: ON</b>\n\n2nd Channel එකට දැන් Caption text නැතුව <b>Image/Video එකයි Link Button එකයි විතරක්</b> යනවා.',
+      '🟢 <b>No-Caption Mode: ON</b>\n\n2nd Channel එකට දැන් <b>Image/Video එකයි Link Button එකයි විතරක්</b> යනවා (Part 1, 2, 3 පෝස්ට් වලට විතරක් 📌 <b>Part X</b> පෙන්නනවා).',
       { parse_mode: 'HTML' }
     );
   } else {
@@ -1401,12 +1453,20 @@ bot.action('admin_post_now', async (ctx) => {
     ...getAdminKeyboard(cfg)
   }).catch(() => {});
 
+  // Kick off self-trigger chain if more posts remain for Target 1 or Target 2
+  const needsChain =
+    (cfg.pending_batch_count || 0) > 0 ||
+    (cfg.secondary_target_channel && (cfg.secondary_pending_count || 0) > 0);
+  if (needsChain) {
+    await triggerNextChain(null, db);
+  }
+
   if (result.busy) {
     await ctx.reply('⏳ Another task is currently running. Please try again in a few seconds.');
   } else if (result.posted > 0) {
     const ch2Note =
       cfg.secondary_target_channel && cfg.secondary_target_channel.id
-        ? `\n🎲 <b>${cfg.secondary_target_channel.title}</b> batch queued next!`
+        ? `\n🎲 <b>${cfg.secondary_target_channel.title}</b> batch queued next (Auto-Chain)!`
         : '';
     await ctx.reply(
       `✅ Published <b>${result.posted}</b> posts to <b>${cfg.target_channel.title}</b>! (Next ID: #${result.nextId})${ch2Note}`,
@@ -1596,6 +1656,14 @@ module.exports = async (req, res) => {
     const db = await getDb();
 
     if (req.method === 'GET') {
+      const query = req.query || {};
+      const isChainCall = query.chain === '1';
+
+      // Verify secret token on self-trigger chain calls
+      if (isChainCall && query.secret !== CHAIN_SECRET) {
+        return res.status(403).json({ ok: false, error: 'Unauthorized chain call' });
+      }
+
       const now = new Date();
       const slDate = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
       const hours = String(slDate.getUTCHours()).padStart(2, '0');
@@ -1604,8 +1672,8 @@ module.exports = async (req, res) => {
       const cfg = await getConfig(db);
       let ranScheduledPost = false;
 
-      // PRIORITY 1A: Check New Scheduled Target Posting
-      if (cfg.is_active && (cfg.schedule_times || []).length > 0) {
+      // PRIORITY 1A: Check New Scheduled Target Posting (Cronjob entry point only)
+      if (!isChainCall && cfg.is_active && (cfg.schedule_times || []).length > 0) {
         const matchedTime = cfg.schedule_times.find((t) => {
           const [tHour, tMin] = t.split(':').map(Number);
           return Number(hours) === tHour && Math.abs(minutes - tMin) < 5;
@@ -1637,20 +1705,24 @@ module.exports = async (req, res) => {
       }
 
       // PRIORITY 2: Run 2nd Target Channel (Smart Random Chunk) ONLY after Target 1 finishes 100%
+      const refreshedAfterP1 = ranScheduledPost ? await getConfig(db) : cfg;
       if (
         !ranScheduledPost &&
-        cfg.is_active &&
-        (cfg.pending_batch_count || 0) === 0 &&
-        (cfg.secondary_pending_count || 0) > 0 &&
-        cfg.secondary_target_channel &&
-        cfg.secondary_target_channel.id
+        refreshedAfterP1.is_active &&
+        (refreshedAfterP1.pending_batch_count || 0) === 0 &&
+        (refreshedAfterP1.secondary_pending_count || 0) > 0 &&
+        refreshedAfterP1.secondary_target_channel &&
+        refreshedAfterP1.secondary_target_channel.id
       ) {
         await runSecondaryPostingBatch(db, startTime, false);
         ranScheduledPost = true;
       }
 
-      // PRIORITY 3: Skip Archive/Restore during scheduled publish window
-      if (!ranScheduledPost) {
+      // Trigger next Self-Chain hop if Target 1 or Target 2 still has pending posts
+      if (ranScheduledPost) {
+        await triggerNextChain(req, db);
+      } else if (!isChainCall) {
+        // PRIORITY 3: Archive/Restore only on normal cronjob ticks (never chained)
         if (cfg.restore_state && cfg.restore_state.is_restoring) {
           await runArchiveRestoreBatch(db, startTime);
         } else if (cfg.archive_sync_enabled) {
@@ -1658,7 +1730,7 @@ module.exports = async (req, res) => {
         }
       }
 
-      return res.status(200).json({ ok: true, keepalive: true });
+      return res.status(200).json({ ok: true, chained: ranScheduledPost });
     }
 
     if (req.method === 'POST' && req.body) {
